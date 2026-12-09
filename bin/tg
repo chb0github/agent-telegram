@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""tg — 2-way Telegram CLI with isolated Forum Topics per agent session.
+
+Credentials are read from ~/.netrc:
+  machine api.telegram.org
+    login <user_chat_id>
+    password <bot_token>
+
+Optional forum group config in ~/.config/tg/config.json:
+  {
+    "group_chat_id": -1001234567890,
+    "allowed_user_id": 123456789
+  }
+"""
+
+import argparse
+import fcntl
+import json
+import netrc
+import os
+import secrets
+import signal
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from pathlib import Path
+
+CONFIG_FILE = Path.home() / ".config" / "tg" / "config.json"
+CACHE_DIR = Path.home() / ".cache" / "tg"
+RESP_DIR = CACHE_DIR / "responses"
+INBOX_DIR = CACHE_DIR / "inbox"
+TOPICS_FILE = CACHE_DIR / "topics.json"
+OFFSET_FILE = CACHE_DIR / "offset.txt"
+LOCK_FILE = CACHE_DIR / "poll.lock"
+
+
+def load_config():
+    try:
+        nrc = netrc.netrc()
+        auth = nrc.authenticators("api.telegram.org")
+    except Exception as e:
+        sys.exit(f"error: failed to read ~/.netrc: {e}")
+    if not auth:
+        sys.exit("error: no 'machine api.telegram.org' entry in ~/.netrc")
+    login_id, _, token = auth
+
+    cfg = {}
+    if CONFIG_FILE.exists():
+        try:
+            cfg = json.loads(CONFIG_FILE.read_text())
+        except Exception as e:
+            sys.exit(f"error: failed to parse {CONFIG_FILE}: {e}")
+
+    group_chat_id = cfg.get("group_chat_id")
+    allowed_user_id = str(cfg.get("allowed_user_id") or login_id)
+    target_chat_id = group_chat_id if group_chat_id is not None else int(login_id)
+    return {
+        "token": token,
+        "target_chat_id": target_chat_id,
+        "is_forum": group_chat_id is not None,
+        "allowed_user_id": allowed_user_id,
+    }
+
+
+def api_call(token: str, method: str, payload: dict = None, timeout: int = 15):
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"} if data is not None else {},
+        method="POST" if data is not None else "GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Telegram API HTTP {e.code}: {detail}") from e
+    if not body.get("ok"):
+        raise RuntimeError(f"Telegram API error: {body.get('description', body)}")
+    return body["result"]
+
+
+def default_session() -> str:
+    return os.environ.get("TG_SESSION") or Path.cwd().name or "agent"
+
+
+def load_topics() -> dict:
+    if not TOPICS_FILE.exists():
+        return {}
+    try:
+        return json.loads(TOPICS_FILE.read_text())
+    except Exception:
+        return {}
+
+
+def save_topics(topics: dict):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = TOPICS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(topics, indent=2))
+    tmp.replace(TOPICS_FILE)
+
+
+def get_thread_id(session_id: str) -> int | None:
+    entry = load_topics().get(session_id)
+    return entry["thread_id"] if entry else None
+
+
+def get_or_create_thread(cfg: dict, session_id: str, title: str = None) -> int | None:
+    if not cfg["is_forum"]:
+        return None
+    topics = load_topics()
+    if session_id in topics:
+        return topics[session_id]["thread_id"]
+
+    topic_name = title or f"{session_id} ({datetime.now().strftime('%b %d %H:%M')})"
+    topic_name = topic_name[:128]
+    res = api_call(cfg["token"], "createForumTopic", {
+        "chat_id": cfg["target_chat_id"],
+        "name": topic_name,
+    })
+    thread_id = res["message_thread_id"]
+    topics[session_id] = {"thread_id": thread_id, "name": topic_name, "created_at": time.time()}
+    save_topics(topics)
+    return thread_id
+
+
+def read_offset() -> int:
+    try:
+        return int(OFFSET_FILE.read_text().strip())
+    except Exception:
+        return 0
+
+
+def write_offset(offset: int):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    OFFSET_FILE.write_text(str(offset))
+
+
+def write_response(key: str, payload: dict):
+    RESP_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = RESP_DIR / f"{key}.json.tmp"
+    dst = RESP_DIR / f"{key}.json"
+    tmp.write_text(json.dumps(payload))
+    tmp.replace(dst)
+
+
+def read_response(key: str):
+    dst = RESP_DIR / f"{key}.json"
+    if not dst.exists():
+        return None
+    try:
+        data = json.loads(dst.read_text())
+        dst.unlink(missing_ok=True)
+        return data
+    except Exception:
+        return None
+
+
+def inbox_path(thread_id: int | None) -> Path:
+    INBOX_DIR.mkdir(parents=True, exist_ok=True)
+    name = f"thread_{thread_id}.jsonl" if thread_id is not None else "general.jsonl"
+    return INBOX_DIR / name
+
+
+def append_inbox(thread_id: int | None, payload: dict):
+    p = inbox_path(thread_id)
+    with open(p, "a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        f.write(json.dumps(payload) + "\n")
+        fcntl.flock(f, fcntl.LOCK_UN)
+
+
+def drain_inbox(thread_id: int | None, peek: bool = False) -> list[dict]:
+    p = inbox_path(thread_id)
+    if not p.exists():
+        return []
+    messages = []
+    with open(p, "r+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        for line in f:
+            line = line.strip()
+            if line:
+                try:
+                    messages.append(json.loads(line))
+                except Exception:
+                    pass
+        if not peek and messages:
+            f.seek(0)
+            f.truncate()
+        fcntl.flock(f, fcntl.LOCK_UN)
+    return messages
+
+
+def process_updates(cfg: dict, updates: list, offset: int) -> int:
+    max_update_id = offset - 1
+    for u in updates:
+        uid = u["update_id"]
+        if uid > max_update_id:
+            max_update_id = uid
+
+        if "callback_query" in u:
+            cq = u["callback_query"]
+            sender_id = str(cq.get("from", {}).get("id", ""))
+            if sender_id != cfg["allowed_user_id"]:
+                continue
+            data = cq.get("data", "")
+            if ":" in data:
+                decision, req_id = data.split(":", 1)
+                write_response(f"req_{req_id}", {"decision": decision, "update_id": uid})
+                try:
+                    api_call(cfg["token"], "answerCallbackQuery", {
+                        "callback_query_id": cq["id"],
+                        "text": f"Recorded: {decision}",
+                    })
+                except Exception:
+                    pass
+                msg = cq.get("message", {})
+                if msg.get("message_id") and msg.get("chat", {}).get("id"):
+                    badge = "✅ Approved" if decision == "approve" else "❌ Denied"
+                    orig_text = msg.get("text", "")
+                    try:
+                        api_call(cfg["token"], "editMessageText", {
+                            "chat_id": msg["chat"]["id"],
+                            "message_id": msg["message_id"],
+                            "text": f"{orig_text}\n\n{badge}",
+                        })
+                    except Exception:
+                        pass
+
+        elif "message" in u:
+            msg = u["message"]
+            sender_id = str(msg.get("from", {}).get("id", ""))
+            if sender_id != cfg["allowed_user_id"]:
+                continue
+            text = msg.get("text")
+            if not text:
+                continue
+            reply_to = msg.get("reply_to_message", {}).get("message_id")
+            thread_id = msg.get("message_thread_id")
+            payload = {
+                "text": text,
+                "update_id": uid,
+                "message_id": msg.get("message_id"),
+                "thread_id": thread_id,
+                "ts": time.time(),
+            }
+            if reply_to:
+                write_response(f"msg_{reply_to}", payload)
+            if thread_id is not None:
+                write_response(f"thread_{thread_id}", payload)
+            else:
+                write_response("latest_msg", payload)
+            append_inbox(thread_id, payload)
+
+    if max_update_id >= offset:
+        new_offset = max_update_id + 1
+        write_offset(new_offset)
+        return new_offset
+    return offset
+
+
+def poll_once(cfg: dict, poll_timeout: int = 3):
+    """Acquire exclusive lock, poll Telegram once, and route updates to response/inbox files."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(LOCK_FILE, "w") as lockf:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # Daemon (or another poller) is already polling; just wait briefly.
+            time.sleep(0.5)
+            return
+
+        offset = read_offset()
+        try:
+            updates = api_call(
+                cfg["token"],
+                "getUpdates",
+                {"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]},
+                timeout=poll_timeout + 10,
+            )
+        except Exception:
+            time.sleep(1)
+            return
+
+        process_updates(cfg, updates, offset)
+
+
+def cmd_daemon(args):
+    """Run continuous long-polling daemon, routing all updates to responses/ and inbox/."""
+    cfg = load_config()
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    running = True
+
+    def handle_sig(signum, frame):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    with open(LOCK_FILE, "w") as lockf:
+        try:
+            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("tg daemon is already running.")
+
+        print(f"[{datetime.now().isoformat()}] tg daemon started (chat={cfg['target_chat_id']})", flush=True)
+        offset = read_offset()
+        while running:
+            try:
+                updates = api_call(
+                    cfg["token"],
+                    "getUpdates",
+                    {"offset": offset, "timeout": 30, "allowed_updates": ["message", "callback_query"]},
+                    timeout=45,
+                )
+                offset = process_updates(cfg, updates, offset)
+            except Exception as e:
+                print(f"[{datetime.now().isoformat()}] poll error: {e}", file=sys.stderr, flush=True)
+                time.sleep(3)
+
+        print(f"[{datetime.now().isoformat()}] tg daemon stopped", flush=True)
+
+
+def send_payload(cfg: dict, thread_id: int | None, text: str, extra: dict = None) -> dict:
+    payload = {"chat_id": cfg["target_chat_id"], "text": text}
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    if extra:
+        payload.update(extra)
+    return api_call(cfg["token"], "sendMessage", payload)
+
+
+def cmd_notify(args):
+    cfg = load_config()
+    thread_id = get_or_create_thread(cfg, args.session, args.title)
+    res = send_payload(cfg, thread_id, args.message)
+    if args.json:
+        print(json.dumps({"ok": True, "message_id": res["message_id"], "thread_id": thread_id}))
+
+
+def cmd_approve(args):
+    cfg = load_config()
+    thread_id = get_or_create_thread(cfg, args.session, args.title)
+    req_id = secrets.token_hex(4)
+    send_payload(cfg, thread_id, args.message, {
+        "reply_markup": {
+            "inline_keyboard": [[
+                {"text": "✅ Approve", "callback_data": f"approve:{req_id}"},
+                {"text": "❌ Deny", "callback_data": f"deny:{req_id}"},
+            ]]
+        }
+    })
+
+    deadline = time.time() + args.timeout
+    key = f"req_{req_id}"
+    while time.time() < deadline:
+        resp = read_response(key)
+        if resp:
+            decision = resp["decision"]
+            print(decision)
+            sys.exit(0 if decision == "approve" else 1)
+        poll_once(cfg, poll_timeout=min(3, max(1, int(deadline - time.time()))))
+
+    print("timeout")
+    sys.exit(2)
+
+
+def cmd_ask(args):
+    cfg = load_config()
+    thread_id = get_or_create_thread(cfg, args.session, args.title)
+    sent_at = time.time()
+    res = send_payload(cfg, thread_id, args.message, {
+        "reply_markup": {"force_reply": True}
+    })
+    msg_id = res["message_id"]
+    deadline = time.time() + args.timeout
+
+    while time.time() < deadline:
+        resp = read_response(f"msg_{msg_id}")
+        if resp:
+            drain_inbox(thread_id)
+            print(resp["text"])
+            sys.exit(0)
+        if thread_id is not None:
+            tresp = read_response(f"thread_{thread_id}")
+            if tresp and tresp.get("ts", 0) >= sent_at:
+                drain_inbox(thread_id)
+                print(tresp["text"])
+                sys.exit(0)
+        else:
+            latest = read_response("latest_msg")
+            if latest and latest.get("ts", 0) >= sent_at:
+                drain_inbox(None)
+                print(latest["text"])
+                sys.exit(0)
+        poll_once(cfg, poll_timeout=min(3, max(1, int(deadline - time.time()))))
+
+    print("timeout", file=sys.stderr)
+    sys.exit(2)
+
+
+def cmd_inbox(args):
+    cfg = load_config()
+    thread_id = get_thread_id(args.session) if cfg["is_forum"] else None
+    if cfg["is_forum"] and thread_id is None:
+        return
+    msgs = drain_inbox(thread_id, peek=args.peek)
+    if args.json:
+        print(json.dumps(msgs))
+    else:
+        for m in msgs:
+            print(m["text"])
+
+
+def cmd_wait(args):
+    """Block until an unprompted message arrives in the session's topic inbox."""
+    cfg = load_config()
+    thread_id = get_or_create_thread(cfg, args.session, args.title) if cfg["is_forum"] else None
+    deadline = (time.time() + args.timeout) if args.timeout > 0 else None
+
+    while True:
+        msgs = drain_inbox(thread_id)
+        if msgs:
+            if args.json:
+                print(json.dumps(msgs))
+            else:
+                for m in msgs:
+                    print(m["text"])
+            sys.exit(0)
+        if deadline is not None and time.time() >= deadline:
+            print("timeout", file=sys.stderr)
+            sys.exit(2)
+        poll_once(cfg, poll_timeout=3)
+
+
+def cmd_close(args):
+    cfg = load_config()
+    if not cfg["is_forum"]:
+        sys.exit(0)
+    topics = load_topics()
+    entry = topics.pop(args.session, None)
+    if not entry:
+        sys.exit(f"No open topic found for session '{args.session}'")
+    api_call(cfg["token"], "closeForumTopic", {
+        "chat_id": cfg["target_chat_id"],
+        "message_thread_id": entry["thread_id"],
+    })
+    save_topics(topics)
+    print(f"Closed topic: {entry['name']}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="tg", description="2-way Telegram CLI with isolated Topics per session")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    def add_common(p):
+        p.add_argument("--session", default=default_session(), help="Session ID (default: $TG_SESSION or cwd name)")
+        p.add_argument("--title", default=None, help="Optional custom topic title when creating a new topic")
+
+    p_notify = sub.add_parser("notify", help="Send a one-way notification")
+    p_notify.add_argument("message", help="Notification text")
+    add_common(p_notify)
+    p_notify.add_argument("--json", action="store_true", help="Output JSON")
+    p_notify.set_defaults(func=cmd_notify)
+
+    p_approve = sub.add_parser("approve", help="Request Approve/Deny confirmation (exit 0=approve, 1=deny, 2=timeout)")
+    p_approve.add_argument("message", help="Approval prompt")
+    add_common(p_approve)
+    p_approve.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default: 300)")
+    p_approve.set_defaults(func=cmd_approve)
+
+    p_ask = sub.add_parser("ask", help="Ask a question and wait for a text reply")
+    p_ask.add_argument("message", help="Question text")
+    add_common(p_ask)
+    p_ask.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default: 300)")
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_inbox = sub.add_parser("inbox", help="Read unread unprompted messages for this session")
+    p_inbox.add_argument("--session", default=default_session(), help="Session ID")
+    p_inbox.add_argument("--peek", action="store_true", help="Do not clear messages after reading")
+    p_inbox.add_argument("--json", action="store_true", help="Output JSON")
+    p_inbox.set_defaults(func=cmd_inbox)
+
+    p_wait = sub.add_parser("wait", help="Wait for an unprompted message in this session's topic")
+    add_common(p_wait)
+    p_wait.add_argument("--timeout", type=int, default=0, help="Timeout in seconds (0 = wait forever)")
+    p_wait.add_argument("--json", action="store_true", help="Output JSON")
+    p_wait.set_defaults(func=cmd_wait)
+
+    p_close = sub.add_parser("close", help="Close/archive the session's Telegram topic")
+    p_close.add_argument("--session", default=default_session(), help="Session ID to close")
+    p_close.set_defaults(func=cmd_close)
+
+    p_daemon = sub.add_parser("daemon", help="Run continuous background poller")
+    p_daemon.set_defaults(func=cmd_daemon)
+
+    args = parser.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
