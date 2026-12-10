@@ -58,8 +58,10 @@ A background `tg daemon` continuously captures any unprompted messages the user 
   tg inbox --session "$TG_SESSION"
   ```
 
-### 5. Close the topic when the session is done
+### 5. Send a final message and close the topic when the session ends
+Always send one final wrap-up/summary message into the thread before ending the session, then close the topic:
 ```bash
+tg notify --session "$TG_SESSION" "Session complete: <brief summary of what was done>."
 tg close --session "$TG_SESSION"
 ```
 
