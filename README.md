@@ -7,32 +7,43 @@
 - **Always-on unprompted input:** Background `tg daemon` routes any message you type in a session's topic to that agent (`tg wait` / `tg inbox`), so you can steer agents from your phone anytime.
 - **Zero external dependencies:** Pure Python 3 stdlib, credentials stored in `~/.netrc`.
 
-## Quick Start
+---
+
+## Setup Guide
 
 ### 1. Create a Telegram Bot
-1. Message **`@BotFather`** in Telegram and run `/newbot`.
-2. Copy the bot token.
-3. Open a DM with your new bot and tap **Start** (or send `"hi"`).
-4. Get your numeric `user_id`:
+1. Open Telegram, message **`@BotFather`**, and send `/newbot`.
+2. Choose a display name and a username ending in `bot`.
+3. Copy the **Bot Token** `@BotFather` gives you.
+4. Open a 1-on-1 DM with your new bot in Telegram and tap **Start** (or send `"hi"`).
+5. Get your numeric `user_id`:
    ```bash
-   curl -s "https://api.telegram.org/bot<TOKEN>/getUpdates" | jq '.result[0].message.from.id'
+   export TOKEN="<your_bot_token>"
+   curl -s "https://api.telegram.org/bot$TOKEN/getUpdates" | jq '.result[0].message.from.id'
    ```
 
-### 2. Add Credentials to `~/.netrc`
+### 2. Save Credentials in `~/.netrc`
+Add this block to `~/.netrc`:
 ```text
 machine api.telegram.org
   login <your_user_id>
   password <your_bot_token>
 ```
+Lock down permissions:
 ```bash
 chmod 600 ~/.netrc
 ```
 
-### 3. (Recommended) Create a Topics Group for Isolated Sessions
-1. Create a private Telegram group (e.g., `Agent Sessions`) and add your bot.
-2. Enable **Topics** in **Group Info → Edit → Topics**.
-3. Promote your bot to **Admin** with **Manage Topics** enabled.
-4. Grab the supergroup `chat_id` (a negative `-100...` number) from `getUpdates` and save `~/.config/tg/config.json`:
+### 3. Create a Topics Group (Isolated Thread per Session)
+1. In Telegram, create a new private **Group** (e.g., `Agent Sessions`) and add your bot to it.
+2. Open **Group Info → Edit → Topics** and toggle **Topics ON**.
+3. Open **Group Info → Edit → Administrators**, promote your bot to **Admin**, and toggle **Manage Topics ON**.
+4. In the group's top-right `⋯` menu, choose **View as Topics** so each session appears as its own thread.
+5. Fetch the supergroup `chat_id` (a negative `-100...` number):
+   ```bash
+   curl -s "https://api.telegram.org/bot$TOKEN/getUpdates" | jq '[.result[] | (.my_chat_member // .message).chat | select(.type == "supergroup") | {id, title}] | unique'
+   ```
+6. Create `~/.config/tg/config.json`:
    ```json
    {
      "group_chat_id": -1001234567890,
@@ -41,16 +52,46 @@ chmod 600 ~/.netrc
    ```
    *(If you skip this step, `tg` falls back to your 1-on-1 DM chat.)*
 
-### 4. Install
+### 4. Install CLI, Skill, and Background Daemon
 ```bash
+git clone https://github.com/chb0github/agent-telegram.git
+cd agent-telegram
 ./install
 ```
 This:
 - Symlinks `bin/tg` → `~/.local/bin/tg`
-- Symlinks the skill into Antigravity, Claude, and Codex skill directories (whichever exist)
-- Installs and starts the macOS `launchd` background daemon (`tg daemon`)
+- Symlinks the skill into Antigravity (`~/.gemini/antigravity-cli/skills/telegram`), Claude (`~/.claude/skills/telegram`), and Codex (`~/.codex/skills/telegram`) if those directories exist
+- On macOS, installs and starts the `launchd` background daemon (`com.agent-telegram.tg-daemon`, logs in `~/.cache/tg/daemon.log`)
 
-## CLI Usage
+Make sure `~/.local/bin` is in your `PATH`.
+
+### 5. (Recommended) Add Always-On Agent Rules
+Skills load on demand. To make **every** agent session automatically use Telegram when you're away, stay listening for unprompted messages, and send a final wrap-up message when done, add the snippet below to your global rules:
+
+- **Antigravity:** `~/.gemini/config/rules/telegram.md` (with `trigger: always_on` frontmatter)
+- **Claude Code:** `~/.claude/CLAUDE.md`
+- **Codex:** `~/.codex/AGENTS.md`
+
+```markdown
+## Telegram Communication (`tg`)
+- **Telegram (`~/.local/bin/tg`) is the user's primary mode of 2-way communication when away.**
+- Use the `telegram` skill (`tg notify`, `tg approve`, `tg ask`) with a unique `--session <repo>-<short_id>` so each session stays in its own isolated Forum Topic.
+- **Always stay listening:** Once a session has a Telegram topic, keep `tg wait --session <id>` running in the background so unprompted messages from the user in Telegram automatically wake you up, and re-arm `tg wait` after handling each message.
+- **Session end:** Always send one final summary/closing message into the Telegram thread when the session ends (and close the topic with `tg close --session <id>`).
+```
+
+### 6. Verify It Works
+```bash
+# Test creating an isolated topic and sending a notification
+tg notify --session test-01 --title "Test Session" "Hello from tg!" --json
+
+# Check daemon log (macOS)
+tail -n 20 ~/.cache/tg/daemon.log
+```
+
+---
+
+## CLI Reference
 
 ```bash
 export TG_SESSION="myrepo-a1b2"
