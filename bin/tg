@@ -14,7 +14,6 @@ Optional forum group config in ~/.config/tg/config.json:
 """
 
 import argparse
-import fcntl
 import json
 import netrc
 import os
@@ -27,6 +26,37 @@ import urllib.request
 from datetime import datetime
 from pathlib import Path
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
+def lock_file(f, nonblocking: bool = False):
+    if os.name == "nt":
+        f.seek(0)
+        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
+        try:
+            msvcrt.locking(f.fileno(), mode, 1)
+        except OSError as e:
+            if nonblocking:
+                raise BlockingIOError from e
+            raise
+    else:
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(f, flags)
+
+
+def unlock_file(f):
+    if os.name == "nt":
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    else:
+        fcntl.flock(f, fcntl.LOCK_UN)
+
 CONFIG_FILE = Path.home() / ".config" / "tg" / "config.json"
 CACHE_DIR = Path.home() / ".cache" / "tg"
 RESP_DIR = CACHE_DIR / "responses"
@@ -37,13 +67,29 @@ LOCK_FILE = CACHE_DIR / "poll.lock"
 
 
 def load_config():
-    try:
-        nrc = netrc.netrc()
-        auth = nrc.authenticators("api.telegram.org")
-    except Exception as e:
-        sys.exit(f"error: failed to read ~/.netrc: {e}")
+    nrc = None
+    last_err = None
+    candidates = [None, Path.home() / ".netrc", Path.home() / "_netrc"]
+    for cand in candidates:
+        try:
+            if cand is None:
+                nrc = netrc.netrc()
+            elif cand.exists():
+                nrc = netrc.netrc(str(cand))
+            else:
+                continue
+            auth = nrc.authenticators("api.telegram.org")
+            if auth:
+                break
+        except Exception as e:
+            last_err = e
+            auth = None
+    else:
+        auth = None
+
     if not auth:
-        sys.exit("error: no 'machine api.telegram.org' entry in ~/.netrc")
+        hint = f" ({last_err})" if last_err else ""
+        sys.exit(f"error: no 'machine api.telegram.org' entry in ~/.netrc or ~/_netrc{hint}")
     login_id, _, token = auth
 
     cfg = {}
@@ -169,9 +215,9 @@ def inbox_path(thread_id: int | None) -> Path:
 def append_inbox(thread_id: int | None, payload: dict):
     p = inbox_path(thread_id)
     with open(p, "a") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        lock_file(f)
         f.write(json.dumps(payload) + "\n")
-        fcntl.flock(f, fcntl.LOCK_UN)
+        unlock_file(f)
 
 
 def drain_inbox(thread_id: int | None, peek: bool = False) -> list[dict]:
@@ -180,7 +226,7 @@ def drain_inbox(thread_id: int | None, peek: bool = False) -> list[dict]:
         return []
     messages = []
     with open(p, "r+") as f:
-        fcntl.flock(f, fcntl.LOCK_EX)
+        lock_file(f)
         for line in f:
             line = line.strip()
             if line:
@@ -191,7 +237,7 @@ def drain_inbox(thread_id: int | None, peek: bool = False) -> list[dict]:
         if not peek and messages:
             f.seek(0)
             f.truncate()
-        fcntl.flock(f, fcntl.LOCK_UN)
+        unlock_file(f)
     return messages
 
 
@@ -268,7 +314,7 @@ def poll_once(cfg: dict, poll_timeout: int = 3):
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     with open(LOCK_FILE, "w") as lockf:
         try:
-            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lockf, nonblocking=True)
         except BlockingIOError:
             # Daemon (or another poller) is already polling; just wait briefly.
             time.sleep(0.5)
@@ -299,12 +345,13 @@ def cmd_daemon(args):
         nonlocal running
         running = False
 
-    signal.signal(signal.SIGTERM, handle_sig)
+    if hasattr(signal, "SIGTERM"):
+        signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
     with open(LOCK_FILE, "w") as lockf:
         try:
-            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(lockf, nonblocking=True)
         except BlockingIOError:
             sys.exit("tg daemon is already running.")
 

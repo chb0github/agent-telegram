@@ -5,11 +5,56 @@
 - **Isolated Forum Topics per session:** Each agent session gets its own dedicated topic thread in a private Telegram group.
 - **2-way approvals & questions:** Inline `✅ Approve` / `❌ Deny` buttons (`tg approve`) and free-text replies (`tg ask`).
 - **Always-on unprompted input:** Background `tg daemon` routes any message you type in a session's topic to that agent (`tg wait` / `tg inbox`), so you can steer agents from your phone anytime.
-- **Zero external dependencies:** Pure Python 3 stdlib, credentials stored in `~/.netrc`.
+- **Zero external dependencies:** Pure Python 3 stdlib (macOS, Linux, and Windows), credentials stored in `~/.netrc` (or `%USERPROFILE%\_netrc` on Windows).
 
 ---
 
-## Setup Guide
+## Agent Onboarding Guide (Hand This Repo to Any Agent)
+
+To hook an agent on **any** machine (macOS, Linux, or Windows) into your Telegram channel, just give it this one-liner:
+
+> Read `https://github.com/chb0github/agent-telegram` and follow the Agent Onboarding Guide to set up and connect this session to Telegram.
+
+If you are an agent following these instructions:
+
+1. **Install `tg` if missing:**
+   - **macOS / Linux:**
+     ```bash
+     git clone https://github.com/chb0github/agent-telegram.git ~/agent-telegram
+     cd ~/agent-telegram && ./install
+     ```
+   - **Windows (PowerShell):**
+     ```powershell
+     git clone https://github.com/chb0github/agent-telegram.git "$env:USERPROFILE\agent-telegram"
+     cd "$env:USERPROFILE\agent-telegram"; .\install.ps1
+     ```
+2. **Check credentials (never print or log the bot token):**
+   - Check `~/.netrc` (or `%USERPROFILE%\_netrc` on Windows) for a `machine api.telegram.org` entry.
+   - If missing, ask the user for their numeric Telegram `user_id` and `bot_token`, then write:
+     ```text
+     machine api.telegram.org
+       login <user_id>
+       password <bot_token>
+     ```
+     (On macOS/Linux, run `chmod 600 ~/.netrc`.)
+3. **Check Forum Group config:**
+   - Check `~/.config/tg/config.json`.
+   - If missing, ask the user for their Forum `group_chat_id` (usually `-100...`, or leave out for DM-only) and write:
+     ```json
+     {
+       "group_chat_id": -1001234567890,
+       "allowed_user_id": 123456789
+     }
+     ```
+4. **Connect this session (follow `SKILL.md`):**
+   - Open an isolated Forum Topic with a unique `--session <machine-or-repo>-<4-char-id>` and `--title` via `tg notify`.
+   - Immediately arm `tg wait --session <id>` in the background so unprompted user messages wake you up, and re-arm it after handling each message.
+   - Use `tg notify`, `tg approve`, and `tg ask` for updates, approvals, and questions.
+   - When finished, send a final summary and close the topic with `tg close --session <id>`.
+
+---
+
+## First-Time Setup Guide
 
 ### 1. Create a Telegram Bot
 1. Open Telegram, message **`@BotFather`**, and send `/newbot`.
