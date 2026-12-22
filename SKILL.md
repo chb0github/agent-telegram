@@ -65,7 +65,9 @@ that topic, drain its inbox, or close it when the desktop chat ends.
 
 The service checks every 15 seconds by day, hourly after 17:00, and never from
 midnight to 06:00 Pacific. A received message resets its delay to 5 seconds;
-empty checks double the delay up to the applicable idle interval. Quiet hours
+empty checks double the base up to the applicable idle interval. Active delays
+include ±20% random jitter, bounded by 5 seconds and the idle cap. Each sampled
+delay is persisted; reaching the cap restores fixed idle polling. Quiet hours
 take precedence. Direct replies to requests received in its topic are authorized
 communication and do not require the separate away-notification conditions.
 

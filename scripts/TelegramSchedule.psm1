@@ -1,5 +1,5 @@
 # Agent summary: Pure Pacific-time polling schedule. Inputs: UTC now/last attempt.
-# Output: next permitted UTC poll time. No auth, I/O, or side effects.
+# Output: next permitted UTC poll time and randomized burst delays. No auth or I/O.
 # Rules: no polling midnight–06:00; idle caps 3600s evening / 15s daytime.
 # A message resets to 5s; empty polls double the interval up to the idle cap.
 function Get-NextTelegramPoll {
@@ -34,4 +34,17 @@ function Get-TelegramBackoff {
     $cap=if($hour -ge 17 -or $hour -lt 6) { 3600 } else { 15 }
     return [int][Math]::Min($cap, [Math]::Max(5,$PreviousSeconds)*2)
 }
-Export-ModuleMember -Function Get-NextTelegramPoll,Get-TelegramBackoff
+function Get-TelegramJitter {
+    param(
+        [ValidateRange(5,3600)][int]$BaseSeconds,
+        [DateTimeOffset]$Now=[DateTimeOffset]::UtcNow,
+        [ValidateRange(0,1)][double]$RandomFraction=(Get-Random -Minimum 0.0 -Maximum 1.0)
+    )
+    $zone=[TimeZoneInfo]::FindSystemTimeZoneById('Pacific Standard Time')
+    $hour=[TimeZoneInfo]::ConvertTime($Now,$zone).Hour
+    $cap=if($hour -ge 17 -or $hour -lt 6) { 3600 } else { 15 }
+    $minimum=[Math]::Min($cap,[Math]::Max(5,[Math]::Ceiling($BaseSeconds*0.8)))
+    $maximum=[Math]::Min($cap,[Math]::Floor($BaseSeconds*1.2))
+    return [int][Math]::Round($minimum+($maximum-$minimum)*$RandomFraction)
+}
+Export-ModuleMember -Function Get-NextTelegramPoll,Get-TelegramBackoff,Get-TelegramJitter

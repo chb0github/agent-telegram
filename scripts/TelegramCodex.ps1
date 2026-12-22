@@ -76,13 +76,17 @@ function Set-Status {
         pendingApprovals=$pending.Count
         nextPollUtc=(Get-ScheduledPoll).ToUniversalTime().ToString('o')
         pollIntervalSeconds=$state.pollIntervalSeconds
-        schedule='Pacific: 00:00-06:00 off. Idle cap 15s 06:00-17:00; 1h 17:00-00:00. New message resets to 5s; empty checks double.'
+        pollDelaySeconds=$state.pollDelaySeconds
+        schedule='Pacific: 00:00-06:00 off. Idle cap 15s 06:00-17:00; 1h 17:00-00:00. Burst base resets to 5s and doubles, with bounded +/-20% jitter.'
     }
 }
 function Save-State { Save-Json $statePath $state }
 function Get-ScheduledPoll([DateTimeOffset]$Now=[DateTimeOffset]::UtcNow) {
     $scheduleArguments=@{Now=$Now;LastAttempt=$lastPoll}
-    if($state.pollBurstActive) { $scheduleArguments.IntervalSeconds=$state.pollIntervalSeconds }
+    if($state.pollBurstActive) {
+        # Sample only after a poll, never when checking the deadline or restarting.
+        $scheduleArguments.IntervalSeconds=if($state.pollDelaySeconds) { $state.pollDelaySeconds } else { $state.pollIntervalSeconds }
+    }
     return Get-NextTelegramPoll @scheduleArguments
 }
 function Update-Backoff([bool]$ReceivedMessage) {
@@ -94,6 +98,9 @@ function Update-Backoff([bool]$ReceivedMessage) {
         $cap=if($hour -ge 17 -or $hour -lt 6) { 3600 } else { 15 }
         if($state.pollIntervalSeconds -ge $cap) { $state.pollBurstActive=$false }
     }
+    $state.pollDelaySeconds=if($state.pollBurstActive) {
+        Get-TelegramJitter -BaseSeconds $state.pollIntervalSeconds -Now $lastPoll
+    } else { $state.pollIntervalSeconds }
 }
 function Invoke-Telegram([string[]]$Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new()

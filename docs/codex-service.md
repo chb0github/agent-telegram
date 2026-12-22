@@ -59,10 +59,15 @@ Times follow the Windows **Pacific Standard Time** zone, including daylight savi
 | 17:00–00:00 | Every hour |
 | 00:00–06:00 | Off |
 
-A newly received message resets the next delay to **5 seconds**. Empty polls
-double it: **5, 10, 20, 40, 80, 160…**, capped at the applicable idle interval.
-Another message resets it to 5 seconds. Quiet hours always override activity.
-The last attempt and backoff survive restarts, so restarting cannot bypass the
+A newly received message resets the base delay to **5 seconds**. Empty polls
+double the base: **5, 10, 20, 40, 80, 160…**, capped at the applicable idle interval.
+During this active backoff, each delay gets random **±20% jitter**, bounded below
+by 5 seconds and above by the idle cap. For example, a 10-second base waits
+8–12 seconds, and a 40-second base waits 32–48 seconds in the evening.
+The base doubles independently of the random delay. Another message resets it.
+Once the base reaches the idle cap, polling returns to the fixed idle schedule.
+Quiet hours always override activity.
+The last attempt, base, and sampled delay survive restarts, so restarting cannot bypass the
 hourly limit. Failed attempts also back off. Polling does not invoke a model;
 ordinary user requests do.
 
@@ -109,7 +114,7 @@ local exception. These files are outside the Git repository.
 ```
 
 The offline checks cover schedule boundaries, daylight-saving transitions,
-activity backoff, quiet-hour precedence, script syntax, and cross-chat filtering.
+activity backoff, jitter bounds and persistence, quiet-hour precedence, script syntax, and cross-chat filtering.
 Also perform an authenticated app-server request and an end-to-end topic check
 when installing. A successful model answer alone does not prove every connector
 has valid credentials.

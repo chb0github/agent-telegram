@@ -36,6 +36,21 @@ $activeNight=Get-NextTelegramPoll -Now ([DateTimeOffset]::Parse('2026-12-23T00:0
 if($activeNight -ne [DateTimeOffset]::Parse('2026-12-23T06:00:00-08:00')) { throw 'Activity bypassed quiet hours.' }
 $day=Get-TelegramBackoff -PreviousSeconds 10 -Now ([DateTimeOffset]::Parse('2026-12-22T12:00:00-08:00'))
 if($day -ne 15) { throw 'Daytime backoff exceeded the 15-second cap.' }
+foreach($case in @(
+    @{base=5;now=$evening;low=5;high=6},
+    @{base=10;now=$evening;low=8;high=12},
+    @{base=40;now=$evening;low=32;high=48},
+    @{base=3200;now=$evening;low=2560;high=3600},
+    @{base=14;now=[DateTimeOffset]::Parse('2026-12-22T12:00:00-08:00');low=12;high=15}
+)) {
+    $low=Get-TelegramJitter -BaseSeconds $case.base -Now $case.now -RandomFraction 0
+    $high=Get-TelegramJitter -BaseSeconds $case.base -Now $case.now -RandomFraction 1
+    if($low -ne $case.low -or $high -ne $case.high) { throw 'Jitter bounds are incorrect.' }
+    foreach($sample in 1..20) {
+        $actual=Get-TelegramJitter -BaseSeconds $case.base -Now $case.now
+        if($actual -lt $case.low -or $actual -gt $case.high) { throw 'Random delay escaped its bounds.' }
+    }
+}
 $bridgeTokens=$null; $bridgeErrors=$null
 $bridgeAst=[Management.Automation.Language.Parser]::ParseFile((Join-Path $PSScriptRoot 'TelegramCodex.ps1'),[ref]$bridgeTokens,[ref]$bridgeErrors)
 foreach($definition in $bridgeAst.FindAll({
@@ -65,6 +80,30 @@ if($idleEvening -ne [DateTimeOffset]::Parse('2026-12-22T17:59:45-08:00')) { thro
 $state.pollBurstActive=$true; $state.pollIntervalSeconds=5
 $activeEvening=Get-ScheduledPoll -Now ([DateTimeOffset]::Parse('2026-12-22T17:00:00-08:00'))
 if($activeEvening -ne [DateTimeOffset]::Parse('2026-12-22T17:00:00-08:00')) { throw 'Active conversation did not retain its fast poll.' }
+$lastPoll=$evening
+$state=@{pollIntervalSeconds=10;pollDelaySeconds=12;pollBurstActive=$true}
+Update-Backoff $false
+if($state.pollIntervalSeconds -ne 20 -or $state.pollDelaySeconds -lt 16 -or $state.pollDelaySeconds -gt 24) {
+    throw 'Backoff doubled the jittered delay instead of the base.'
+}
+$due=Get-ScheduledPoll -Now $evening
+$state=$state | ConvertTo-Json | ConvertFrom-Json -AsHashtable
+foreach($check in 1..20) {
+    if((Get-ScheduledPoll -Now $evening) -ne $due) { throw 'Persisted jitter was resampled when checking the deadline.' }
+}
+Update-Backoff $true
+if($state.pollIntervalSeconds -ne 5 -or $state.pollDelaySeconds -lt 5 -or $state.pollDelaySeconds -gt 6) {
+    throw 'New message did not reset jittered backoff.'
+}
+$state.pollIntervalSeconds=2560
+Update-Backoff $false
+if($state.pollBurstActive -or $state.pollDelaySeconds -ne 3600 -or
+   (Get-ScheduledPoll -Now $evening) -ne $evening.AddHours(1)) { throw 'Jitter changed the hourly idle schedule.' }
+$state=@{pollIntervalSeconds=10;pollDelaySeconds=12;pollBurstActive=$true}
+$lastPoll=[DateTimeOffset]::Parse('2026-12-22T23:59:55-08:00')
+if((Get-ScheduledPoll -Now $lastPoll) -ne [DateTimeOffset]::Parse('2026-12-23T06:00:00-08:00')) {
+    throw 'Jittered delay bypassed the midnight cutoff.'
+}
 foreach($file in Get-ChildItem -LiteralPath $PSScriptRoot -File | Where-Object Extension -in '.ps1','.psm1') {
     $parseErrors=$null; $tokens=$null
     $null=[Management.Automation.Language.Parser]::ParseFile($file.FullName,[ref]$tokens,[ref]$parseErrors)
@@ -123,4 +162,4 @@ with open(sys.argv[2],'a+') as f:
     print("Windows cross-process locking and file-position preservation: passed")
 '@ | python -
 if($LASTEXITCODE -ne 0) { throw 'Telegram routing regression failed.' }
-'Pacific schedule, binary backoff, quiet-hour precedence, approval expiry/replay protection, and PowerShell syntax: passed'
+'Pacific schedule, jittered binary backoff and persistence, quiet-hour precedence, approval expiry/replay protection, and PowerShell syntax: passed'
