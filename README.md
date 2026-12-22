@@ -7,27 +7,37 @@
 - **Always-on unprompted input:** Background `tg daemon` routes any message you type in a session's topic to that agent (`tg wait` / `tg inbox`), so you can steer agents from your phone anytime.
 - **Zero external dependencies:** Pure Python 3 stdlib (macOS, Linux, and Windows), credentials stored in `~/.netrc` (or `%USERPROFILE%\_netrc` on Windows).
 
+> **Corporate Network Warning:** `tg` sends outbound HTTPS requests to `api.telegram.org` (and `tg daemon` maintains a persistent long-poll connection). This activity **may be detected, blocked, or alerted on by corporate firewalls, proxies, or EDR tools** — use judiciously and only in environments where it is permitted.
+
 ---
 
 ## Agent Onboarding Guide (Hand This Repo to Any Agent)
 
 To hook an agent on **any** machine (macOS, Linux, or Windows) into your Telegram channel, just give it this one-liner:
 
-> Read `https://github.com/chb0github/agent-telegram` and follow the Agent Onboarding Guide to set up and connect this session to Telegram.
+> Read `https://github.com/chb0github/agent-telegram` and follow `AGENTS.md` / the Agent Onboarding Guide to set up and connect this session to Telegram.
 
 If you are an agent following these instructions:
 
 1. **Install `tg` if missing:**
-   - **macOS / Linux:**
+   - **macOS:**
      ```bash
      git clone https://github.com/chb0github/agent-telegram.git ~/agent-telegram
      cd ~/agent-telegram && ./install
      ```
+     *(Automatically installs and starts the `launchd` background daemon.)*
+   - **Linux:**
+     ```bash
+     git clone https://github.com/chb0github/agent-telegram.git ~/agent-telegram
+     cd ~/agent-telegram && ./install
+     ```
+     *(Ensure `~/.local/bin` is on your `PATH`. Optionally run `nohup tg daemon > ~/.cache/tg/daemon.log 2>&1 &` or a user `systemd` service for always-on background polling.)*
    - **Windows (PowerShell):**
      ```powershell
      git clone https://github.com/chb0github/agent-telegram.git "$env:USERPROFILE\agent-telegram"
      cd "$env:USERPROFILE\agent-telegram"; .\install.ps1
      ```
+     *(Requires Python 3 on `PATH`. Creates `%USERPROFILE%\.local\bin\tg.cmd` and adds it to your User `PATH`. Optionally start the daemon with `Start-Process -WindowStyle Hidden python "$env:USERPROFILE\agent-telegram\bin\tg","daemon"`.)*
 2. **Check credentials (never print or log the bot token):**
    - Check `~/.netrc` (or `%USERPROFILE%\_netrc` on Windows) for a `machine api.telegram.org` entry.
    - If missing, ask the user for their numeric Telegram `user_id` and `bot_token`, then write:
