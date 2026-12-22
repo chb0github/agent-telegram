@@ -1,0 +1,15 @@
+name: Windows Telegram service
+on:
+  push:
+  pull_request:
+jobs:
+  offline-checks:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Schedule, routing, approval, and lock regression checks
+        shell: pwsh
+        run: ./scripts/Test-TelegramCodex.ps1

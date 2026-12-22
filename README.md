@@ -1,5 +1,9 @@
 # agent-telegram (`tg`)
 
+For an agent that can respond while the desktop chat is closed, see the
+[Windows Codex app-server service](docs/codex-service.md). It includes a saved
+conversation, action approvals, Pacific quiet hours, and binary polling backoff.
+
 2-way Telegram communication for AI coding agents (**Antigravity**, **Claude Code**, **Codex**).
 
 - **Isolated Forum Topics per session:** Each agent session gets its own dedicated topic thread in a private Telegram group.

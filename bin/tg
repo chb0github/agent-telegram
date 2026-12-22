@@ -27,21 +27,15 @@ from datetime import datetime
 from pathlib import Path
 
 if os.name == "nt":
-    import msvcrt
+    import tg_windows_lock as winlock
 else:
     import fcntl
 
 
 def lock_file(f, nonblocking: bool = False):
     if os.name == "nt":
-        f.seek(0)
-        mode = msvcrt.LK_NBLCK if nonblocking else msvcrt.LK_LOCK
-        try:
-            msvcrt.locking(f.fileno(), mode, 1)
-        except OSError as e:
-            if nonblocking:
-                raise BlockingIOError from e
-            raise
+        flags = winlock.LOCK_EX | (winlock.LOCK_NB if nonblocking else 0)
+        winlock.flock(f, flags)
     else:
         flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
         fcntl.flock(f, flags)
@@ -49,11 +43,7 @@ def lock_file(f, nonblocking: bool = False):
 
 def unlock_file(f):
     if os.name == "nt":
-        try:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        except OSError:
-            pass
+        winlock.flock(f, winlock.LOCK_UN)
     else:
         fcntl.flock(f, fcntl.LOCK_UN)
 
@@ -312,7 +302,7 @@ def process_updates(cfg: dict, updates: list, offset: int) -> int:
 def poll_once(cfg: dict, poll_timeout: int = 3):
     """Acquire exclusive lock, poll Telegram once, and route updates to response/inbox files."""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    with open(LOCK_FILE, "w") as lockf:
+    with open(LOCK_FILE, "a+") as lockf:
         try:
             lock_file(lockf, nonblocking=True)
         except BlockingIOError:
@@ -349,7 +339,7 @@ def cmd_daemon(args):
         signal.signal(signal.SIGTERM, handle_sig)
     signal.signal(signal.SIGINT, handle_sig)
 
-    with open(LOCK_FILE, "w") as lockf:
+    with open(LOCK_FILE, "a+") as lockf:
         try:
             lock_file(lockf, nonblocking=True)
         except BlockingIOError:
